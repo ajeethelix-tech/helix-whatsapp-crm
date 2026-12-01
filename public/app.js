@@ -1815,8 +1815,8 @@ async function fetchBotStatus() {
   }
 }
 
-function updateBotStatusUI({ connected, qrData }) {
-  state.botStatus = { connected, qrData };
+function updateBotStatusUI({ connected, qrData, lastError }) {
+  state.botStatus = { connected, qrData, lastError };
 
   if (connected) {
     if (qrPollTimer) {
@@ -1869,14 +1869,24 @@ function updateBotStatusUI({ connected, qrData }) {
     if (elements.statusText) elements.statusText.textContent = 'Connecting...';
     if (elements.statusSub) elements.statusSub.textContent = 'Generating QR Barcode';
 
+    const errorBanner = lastError
+      ? `<p style="color: #B91C1C; background: #FEF2F2; border: 1px solid #FECACA; border-radius: 6px; padding: 8px 12px; font-size: 12px; margin: 0 auto 14px auto; max-width: 380px;">${escapeHtml(lastError)}</p>`
+      : '';
+
     const loadingHTML = `
       <div class="qr-placeholder" style="padding: 24px; text-align: center;">
         <i class="fa-solid fa-circle-notch fa-spin" style="font-size: 40px; color: var(--primary); margin-bottom: 12px;"></i>
         <h3 style="margin-bottom: 6px;">Preparing WhatsApp QR Barcode...</h3>
         <p style="color: var(--text-secondary); margin-bottom: 14px;">Initializing WhatsApp connection engine...</p>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="fetchBotStatus()" style="font-size: 12px; padding: 6px 12px;">
-          <i class="fa-solid fa-rotate"></i> Check Barcode Status
-        </button>
+        ${errorBanner}
+        <div style="display: flex; gap: 8px; justify-content: center; flex-wrap: wrap;">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="fetchBotStatus()" style="font-size: 12px; padding: 6px 12px;">
+            <i class="fa-solid fa-rotate"></i> Check Barcode Status
+          </button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="disconnectWhatsApp()" style="font-size: 12px; padding: 6px 12px; color: #DC2626; border-color: #FCA5A5;">
+            <i class="fa-solid fa-arrows-rotate"></i> Reset &amp; Regenerate QR
+          </button>
+        </div>
       </div>
     `;
     if (elements.qrWidgetContainer) elements.qrWidgetContainer.innerHTML = loadingHTML;

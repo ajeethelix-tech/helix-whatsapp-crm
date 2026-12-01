@@ -1378,6 +1378,7 @@ async function handleDirectIntent(sock, io, chatId, name, phone, text, directInt
 let sock = null, qrData = null, connected = false;
 let reconnectTimeout = null;
 let isStartingBot = false;
+let lastConnectionError = null;
 
 function scheduleRestart(io, delay = 5000) {
   if (reconnectTimeout) clearTimeout(reconnectTimeout);
@@ -1409,6 +1410,38 @@ function repairSignalSession(jidOrLid) {
   } catch (e) {}
 }
 
+async function resolveWhatsAppWebVersion(fetchLatestWaWebVersion, fetchLatestBaileysVersion) {
+  // Known current WhatsApp Web revision fallback (prevents 405 Connection Failure on stale bundled versions)
+  let version = [2, 3000, 1056653580];
+
+  if (typeof fetchLatestWaWebVersion === 'function') {
+    try {
+      const waWeb = await fetchLatestWaWebVersion({ timeout: 8000 });
+      if (waWeb?.isLatest && Array.isArray(waWeb?.version) && waWeb.version.length === 3) {
+        console.log(`🌐 Using live WhatsApp Web version: ${waWeb.version.join('.')}`);
+        return waWeb.version;
+      }
+    } catch (e) {
+      console.warn('⚠️ fetchLatestWaWebVersion failed:', e.message);
+    }
+  }
+
+  if (typeof fetchLatestBaileysVersion === 'function') {
+    try {
+      const v = await fetchLatestBaileysVersion({ timeout: 8000 });
+      if (Array.isArray(v?.version) && v.version.length === 3 && v.version[2] > version[2]) {
+        console.log(`📦 Using Baileys manifest version: ${v.version.join('.')}`);
+        return v.version;
+      }
+    } catch (e) {
+      console.warn('⚠️ fetchLatestBaileysVersion failed:', e.message);
+    }
+  }
+
+  console.log(`ℹ️ Using fallback WhatsApp Web version: ${version.join('.')}`);
+  return version;
+}
+
 async function startBot(io) {
   if (isStartingBot) {
     console.log('⚠️ startBot already in progress, skipping duplicate call.');
@@ -1434,16 +1467,10 @@ async function startBot(io) {
   try {
     const baileys = await import('@whiskeysockets/baileys');
     const makeWASocket = baileys.default?.default || baileys.default || baileys.makeWASocket;
-    const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = baileys;
+    const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion } = baileys;
 
     const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-    let version = [2, 3000, 1015901307];
-    try {
-      const v = await fetchLatestBaileysVersion();
-      if (v && v.version) version = v.version;
-    } catch (e) {
-      console.log('Using default Baileys version');
-    }
+    const version = await resolveWhatsAppWebVersion(fetchLatestWaWebVersion, fetchLatestBaileysVersion);
 
     sock = makeWASocket({
       version,
@@ -1463,19 +1490,21 @@ async function startBot(io) {
           console.log('⚠️ Ignoring QR code since WhatsApp is already connected.');
           return;
         }
+        lastConnectionError = null;
         qrData = await qrcode.toDataURL(qr);
         console.log('\n📱 WhatsApp QR Code Ready for Scanning on CRM Dashboard!\n');
-        io.emit('bot-status', { connected: false, qrData });
+        io.emit('bot-status', { connected: false, qrData, lastError: null });
       }
       if (connection === 'open') {
         if (reconnectTimeout) {
           clearTimeout(reconnectTimeout);
           reconnectTimeout = null;
         }
+        lastConnectionError = null;
         qrData = null;
         connected = true;
         console.log('\n🟢 WhatsApp CONNECTED! CRM Live Desktop & Auto-Bot Active.\n');
-        io.emit('bot-status', { connected: true, qrData: null });
+        io.emit('bot-status', { connected: true, qrData: null, lastError: null });
 
         // Safe WhatsApp Account-Switch Isolation Guard:
         const currentBotNumber = sock.user?.id ? sock.user.id.split(':')[0].replace(/[^0-9]/g, '') : '';
@@ -1499,11 +1528,23 @@ async function startBot(io) {
       }
       if (connection === 'close') {
         connected = false;
-        const code = (lastDisconnect?.error instanceof Boom) ? lastDisconnect.error.output.statusCode : 0;
-        if (code === DisconnectReason.loggedOut) {
-          console.log('❌ Logged out from WhatsApp. Resetting session for new QR code...');
+        const code =
+          lastDisconnect?.error?.output?.statusCode ||
+          (lastDisconnect?.error instanceof Boom ? lastDisconnect.error.output.statusCode : 0) ||
+          Number(lastDisconnect?.error?.data?.reason || 0);
+        const errMsg = lastDisconnect?.error?.message || 'Connection closed';
+        lastConnectionError = code ? `Code ${code}: ${errMsg}` : errMsg;
+        console.log(`⚠️ WhatsApp connection closed (${lastConnectionError})`);
+
+        const shouldResetSession =
+          code === DisconnectReason.loggedOut ||
+          code === DisconnectReason.badSession ||
+          code === DisconnectReason.multideviceMismatch;
+
+        if (shouldResetSession) {
+          console.log(`❌ Session invalid/logged out (code ${code}). Resetting session for new QR code...`);
           qrData = null;
-          io.emit('bot-status', { connected: false, qrData: null });
+          io.emit('bot-status', { connected: false, qrData: null, lastError: lastConnectionError });
           try {
             const sessionDir = SESSION_DIR;
             if (fs.existsSync(sessionDir)) {
@@ -1515,16 +1556,22 @@ async function startBot(io) {
           }
           scheduleRestart(io, 1500);
         } else {
+          io.emit('bot-status', { connected: false, qrData, lastError: lastConnectionError });
           console.log('Reconnecting in 5s...');
           scheduleRestart(io, 5000);
         }
       }
     });
   } catch (err) {
+    lastConnectionError = err.message;
     console.error('Error starting bot:', err);
+    io.emit('bot-status', { connected: false, qrData: null, lastError: lastConnectionError });
+    scheduleRestart(io, 5000);
   } finally {
     isStartingBot = false;
   }
+
+  if (!sock) return;
 
   const processedMessageIds = new Set();
 
@@ -3380,7 +3427,7 @@ app.get('/api/network-info', (req, res) => {
 // BOT DISCONNECT / RE-LINK NEW WHATSAPP NUMBER
 // ----------------------------------------------------
 app.get('/api/bot/status', (req, res) => {
-  res.json({ connected, qrData });
+  res.json({ connected, qrData, lastError: lastConnectionError });
 });
 
 app.post('/api/bot/disconnect', async (req, res) => {
@@ -3595,7 +3642,7 @@ setInterval(async () => {
 // Socket.IO Connection Event
 io.on('connection', (socket) => {
   console.log('⚡ CRM Dashboard Web Socket Connected:', socket.id);
-  socket.emit('bot-status', { connected, qrData });
+  socket.emit('bot-status', { connected, qrData, lastError: lastConnectionError });
 });
 
 // Start Server & Init DB with dynamic port fallback
