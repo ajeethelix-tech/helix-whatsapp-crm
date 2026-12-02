@@ -1795,7 +1795,16 @@ async function saveConfig(e) {
 // ----------------------------------------------------
 
 let qrPollTimer = null;
+let statusHeartbeatStarted = false;
 async function fetchBotStatus() {
+  if (!statusHeartbeatStarted) {
+    statusHeartbeatStarted = true;
+    setInterval(() => {
+      fetch('/api/bot/status').then(r => r.ok ? r.json() : null).then(d => {
+        if (d) updateBotStatusUI(d);
+      }).catch(() => {});
+    }, 4 * 60 * 1000);
+  }
   if (qrPollTimer) {
     clearTimeout(qrPollTimer);
     qrPollTimer = null;

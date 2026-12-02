@@ -562,6 +562,19 @@ Reply with a number (1-6) or type your question in plain English or Hindi.`
     await run(`UPDATE drip_templates SET message = REPLACE(message, 'Helix BioFast', 'Biofast Laboratories (formerly Helix BioGenesis)') WHERE message LIKE '%Helix BioFast%'`);
     await run(`UPDATE drip_templates SET title = REPLACE(title, 'Helix BioFast Labs', 'Biofast Laboratories') WHERE title LIKE '%Helix BioFast Labs%'`);
     await run(`UPDATE drip_templates SET title = REPLACE(title, 'Helix BioFast', 'Biofast Laboratories') WHERE title LIKE '%Helix BioFast%'`);
+
+    // Auto-cleanup: Remove phantom WhatsApp @lid / @newsletter "Chat synchronized" entries with 0 messages
+    await run(`
+      DELETE FROM chats
+      WHERE last_message = 'Chat synchronized'
+        AND chat_id NOT IN (SELECT DISTINCT chat_id FROM messages WHERE chat_id IS NOT NULL)
+        AND (
+          chat_id LIKE '%@lid'
+          OR chat_id LIKE '%@newsletter'
+          OR chat_id LIKE '120363%'
+          OR LENGTH(COALESCE(phone, '')) >= 13
+        )
+    `);
   } catch (migErr) {
     console.warn('Auto-migration note in initDb:', migErr.message);
   }
@@ -573,18 +586,31 @@ Reply with a number (1-6) or type your question in plain English or Hindi.`
 // DB HELPER METHODS
 // ----------------------------------------------------
 
+function isValidRealPhoneDigits(digits) {
+  return !!digits && digits.length >= 10 && digits.length <= 13 && !digits.startsWith('120363');
+}
+
 async function resolveCanonicalJidAndPhone(chatId, phoneHint = null) {
   let cleanPhone = phoneHint ? normalizeIndianPhone(phoneHint) : null;
+  if (cleanPhone && !isValidRealPhoneDigits(cleanPhone)) {
+    cleanPhone = null;
+  }
   if (!cleanPhone && chatId && chatId.endsWith('@s.whatsapp.net')) {
-    cleanPhone = normalizeIndianPhone(chatId.split('@')[0]);
+    const candidate = normalizeIndianPhone(chatId.split('@')[0]);
+    if (isValidRealPhoneDigits(candidate)) {
+      cleanPhone = candidate;
+    }
   }
   if (!cleanPhone && chatId && chatId.endsWith('@lid')) {
     const contact = await get('SELECT phone FROM contacts WHERE jid = ? AND phone IS NOT NULL AND phone != ""', [chatId]);
     if (contact && contact.phone) {
-      cleanPhone = normalizeIndianPhone(contact.phone);
+      const candidate = normalizeIndianPhone(contact.phone);
+      if (isValidRealPhoneDigits(candidate)) {
+        cleanPhone = candidate;
+      }
     }
   }
-  if (cleanPhone && cleanPhone.length >= 10) {
+  if (isValidRealPhoneDigits(cleanPhone)) {
     return {
       canonicalJid: `${cleanPhone}@s.whatsapp.net`,
       phone: cleanPhone
@@ -592,7 +618,7 @@ async function resolveCanonicalJidAndPhone(chatId, phoneHint = null) {
   }
   return {
     canonicalJid: chatId,
-    phone: cleanPhone || (chatId ? chatId.split('@')[0] : '')
+    phone: cleanPhone || ''
   };
 }
 
@@ -779,7 +805,11 @@ async function getAllChats() {
     SELECT c.*, MIN(m.timestamp) as first_message_time, COUNT(m.id) as msg_count 
     FROM chats c 
     LEFT JOIN messages m ON c.chat_id = m.chat_id 
-    WHERE c.chat_id NOT LIKE '%@newsletter' AND c.chat_id NOT LIKE '%@broadcast' AND c.chat_id NOT LIKE '%@g.us'
+    WHERE c.chat_id NOT LIKE '%@newsletter'
+      AND c.chat_id NOT LIKE '%@broadcast'
+      AND c.chat_id NOT LIKE '%@g.us'
+      AND c.chat_id NOT LIKE '%@lid'
+      AND c.chat_id NOT LIKE '120363%'
     GROUP BY c.chat_id 
     ORDER BY c.last_message_time DESC
   `);
@@ -2330,5 +2360,6 @@ module.exports = {
   markDripOptIn,
   getDripConsentData,
   exportConsentToCsv,
-  purgeChatCompletely
+  purgeChatCompletely,
+  resolveCanonicalJidAndPhone
 };

@@ -1379,6 +1379,7 @@ let sock = null, qrData = null, connected = false;
 let reconnectTimeout = null;
 let isStartingBot = false;
 let lastConnectionError = null;
+let consecutiveBadSessionCount = 0;
 
 function scheduleRestart(io, delay = 5000) {
   if (reconnectTimeout) clearTimeout(reconnectTimeout);
@@ -1467,7 +1468,7 @@ async function startBot(io) {
   try {
     const baileys = await import('@whiskeysockets/baileys');
     const makeWASocket = baileys.default?.default || baileys.default || baileys.makeWASocket;
-    const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion } = baileys;
+    const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, Browsers } = baileys;
 
     const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
     const version = await resolveWhatsAppWebVersion(fetchLatestWaWebVersion, fetchLatestBaileysVersion);
@@ -1477,7 +1478,12 @@ async function startBot(io) {
       auth: state,
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false,
-      browser: ['Biofast Laboratories CRM', 'Chrome', '1.0'],
+      browser: typeof Browsers?.ubuntu === 'function' ? Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '22.04.4'],
+      markOnlineOnConnect: false,
+      keepAliveIntervalMs: 25000,
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      retryRequestDelayMs: 500,
       syncFullHistory: false,
       getMessage: getBaileysStoredMessage
     });
@@ -1491,6 +1497,7 @@ async function startBot(io) {
           return;
         }
         lastConnectionError = null;
+        consecutiveBadSessionCount = 0;
         qrData = await qrcode.toDataURL(qr);
         console.log('\n📱 WhatsApp QR Code Ready for Scanning on CRM Dashboard!\n');
         io.emit('bot-status', { connected: false, qrData, lastError: null });
@@ -1501,6 +1508,7 @@ async function startBot(io) {
           reconnectTimeout = null;
         }
         lastConnectionError = null;
+        consecutiveBadSessionCount = 0;
         qrData = null;
         connected = true;
         console.log('\n🟢 WhatsApp CONNECTED! CRM Live Desktop & Auto-Bot Active.\n');
@@ -1536,13 +1544,20 @@ async function startBot(io) {
         lastConnectionError = code ? `Code ${code}: ${errMsg}` : errMsg;
         console.log(`⚠️ WhatsApp connection closed (${lastConnectionError})`);
 
+        if (code === DisconnectReason.badSession) {
+          consecutiveBadSessionCount += 1;
+        } else {
+          consecutiveBadSessionCount = 0;
+        }
+
         const shouldResetSession =
           code === DisconnectReason.loggedOut ||
-          code === DisconnectReason.badSession ||
-          code === DisconnectReason.multideviceMismatch;
+          code === DisconnectReason.multideviceMismatch ||
+          (code === DisconnectReason.badSession && consecutiveBadSessionCount >= 3);
 
         if (shouldResetSession) {
           console.log(`❌ Session invalid/logged out (code ${code}). Resetting session for new QR code...`);
+          consecutiveBadSessionCount = 0;
           qrData = null;
           io.emit('bot-status', { connected: false, qrData: null, lastError: lastConnectionError });
           try {
@@ -1556,9 +1571,10 @@ async function startBot(io) {
           }
           scheduleRestart(io, 1500);
         } else {
+          const retryDelay = code === DisconnectReason.connectionReplaced ? 15000 : 5000;
           io.emit('bot-status', { connected: false, qrData, lastError: lastConnectionError });
-          console.log('Reconnecting in 5s...');
-          scheduleRestart(io, 5000);
+          console.log(`Reconnecting in ${retryDelay / 1000}s...`);
+          scheduleRestart(io, retryDelay);
         }
       }
     });
@@ -1598,8 +1614,18 @@ async function startBot(io) {
         }
       }
 
-      // Ignore broadcast status updates and group chats
-      if (msg.key.remoteJid === 'status@broadcast' || msg.key.remoteJid.endsWith('@g.us')) continue;
+      // Ignore broadcast status updates, channels/newsletters, and group chats
+      const remoteJid = msg.key.remoteJid;
+      if (
+        remoteJid === 'status@broadcast' ||
+        remoteJid === '0@s.whatsapp.net' ||
+        remoteJid.endsWith('@g.us') ||
+        remoteJid.endsWith('@newsletter') ||
+        remoteJid.endsWith('@broadcast') ||
+        remoteJid.startsWith('120363')
+      ) {
+        continue;
+      }
 
       // Extract text
       const text = extractMessageText(msg);
@@ -1637,6 +1663,47 @@ async function startBot(io) {
     }
   });
 
+  // Helper to sync valid real-phone chats while filtering out raw @lid privacy IDs and @newsletter channels
+  async function syncWhatsAppChatRecord(ch) {
+    const jid = ch?.id;
+    if (
+      !jid ||
+      jid === 'status@broadcast' ||
+      jid === '0@s.whatsapp.net' ||
+      jid.endsWith('@g.us') ||
+      jid.endsWith('@newsletter') ||
+      jid.endsWith('@broadcast') ||
+      jid.startsWith('120363')
+    ) {
+      return false;
+    }
+
+    let resolvedPhone = null;
+    if (ch.pnJid && ch.pnJid.endsWith('@s.whatsapp.net')) {
+      resolvedPhone = db.normalizeIndianPhone(ch.pnJid.split('@')[0].replace(/[^0-9]/g, ''));
+    } else if (jid.endsWith('@lid')) {
+      if (lidToPhoneMap.has(jid)) {
+        resolvedPhone = db.normalizeIndianPhone(lidToPhoneMap.get(jid));
+      } else {
+        const mapped = await db.resolveCanonicalJidAndPhone(jid, null);
+        if (mapped?.phone && mapped.canonicalJid?.endsWith('@s.whatsapp.net')) {
+          resolvedPhone = mapped.phone;
+        }
+      }
+    } else if (jid.endsWith('@s.whatsapp.net')) {
+      resolvedPhone = db.normalizeIndianPhone(jid.split('@')[0].replace(/[^0-9]/g, ''));
+    }
+
+    if (!resolvedPhone || resolvedPhone.length < 10 || resolvedPhone.length > 13 || resolvedPhone.startsWith('120363')) {
+      return false;
+    }
+
+    const canonicalJid = `${resolvedPhone}@s.whatsapp.net`;
+    const name = ch.name || ch.verifiedName || null;
+    await db.upsertChat(canonicalJid, name, resolvedPhone, null, false);
+    return true;
+  }
+
   // Listen to full messaging history set (sent on initial WhatsApp Web sync)
   sock.ev.on('messaging-history.set', async ({ chats, contacts, messages, isLatest }) => {
     if (contacts && contacts.length > 0) {
@@ -1662,13 +1729,7 @@ async function startBot(io) {
       console.log(`💬 [HISTORY SYNC] Received ${chats.length} chats from WhatsApp`);
       try {
         for (const ch of chats) {
-          const jid = ch.id;
-          if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
-          const phone = jid.split('@')[0].replace(/[^0-9]/g, '');
-          const cleanPhone = db.normalizeIndianPhone(phone);
-          const canonicalJid = (cleanPhone && cleanPhone.length >= 10) ? `${cleanPhone}@s.whatsapp.net` : jid;
-          const name = ch.name || null;
-          await db.upsertChat(canonicalJid, name, cleanPhone, null, false);
+          await syncWhatsAppChatRecord(ch);
         }
         io.emit('chats-updated');
       } catch (err) {
@@ -1692,13 +1753,7 @@ async function startBot(io) {
       console.log(`💬 [CHATS SET] Received ${chats.length} chats from WhatsApp`);
       try {
         for (const ch of chats) {
-          const jid = ch.id;
-          if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
-          const phone = jid.split('@')[0].replace(/[^0-9]/g, '');
-          const cleanPhone = db.normalizeIndianPhone(phone);
-          const canonicalJid = (cleanPhone && cleanPhone.length >= 10) ? `${cleanPhone}@s.whatsapp.net` : jid;
-          const name = ch.name || null;
-          await db.upsertChat(canonicalJid, name, cleanPhone, null, false);
+          await syncWhatsAppChatRecord(ch);
         }
         io.emit('chats-updated');
       } catch (err) {
@@ -1712,13 +1767,7 @@ async function startBot(io) {
     if (chats && chats.length > 0) {
       try {
         for (const ch of chats) {
-          const jid = ch.id;
-          if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
-          const phone = jid.split('@')[0].replace(/[^0-9]/g, '');
-          const cleanPhone = db.normalizeIndianPhone(phone);
-          const canonicalJid = (cleanPhone && cleanPhone.length >= 10) ? `${cleanPhone}@s.whatsapp.net` : jid;
-          const name = ch.name || null;
-          await db.upsertChat(canonicalJid, name, cleanPhone, null, false);
+          await syncWhatsAppChatRecord(ch);
         }
         io.emit('chats-updated');
       } catch (err) {
@@ -1732,13 +1781,7 @@ async function startBot(io) {
     if (updates && updates.length > 0) {
       try {
         for (const u of updates) {
-          const jid = u.id;
-          if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
-          const phone = jid.split('@')[0].replace(/[^0-9]/g, '');
-          const cleanPhone = db.normalizeIndianPhone(phone);
-          const canonicalJid = (cleanPhone && cleanPhone.length >= 10) ? `${cleanPhone}@s.whatsapp.net` : jid;
-          const name = u.name || null;
-          await db.upsertChat(canonicalJid, name, cleanPhone, null, false);
+          await syncWhatsAppChatRecord(u);
         }
         io.emit('chats-updated');
       } catch (err) {
@@ -1822,6 +1865,11 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // REST API ENDPOINTS FOR CRM DASHBOARD
+
+// Lightweight Health Check endpoint (keeps service awake when monitored)
+app.get('/health', (req, res) => {
+  res.json({ ok: true, connected, uptime: Math.round(process.uptime()) });
+});
 
 // 1. Dashboard Summary Metrics
 app.get('/api/stats', async (req, res) => {
