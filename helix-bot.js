@@ -522,14 +522,119 @@ async function getBaileysStoredMessage(key) {
   return undefined;
 }
 
-async function sendAndStoreMessage(sockInstance, targetJid, content, options = {}, plainTextFallback = null) {
-  if (!sockInstance) throw new Error('WhatsApp socket not initialized');
-  const sent = await sockInstance.sendMessage(targetJid, content, options);
-  if (sent && sent.key && sent.key.id) {
-    const textToStore = plainTextFallback || (typeof content?.text === 'string' ? content.text : (content?.caption || null));
-    await storeBaileysMessage(sent.key.id, targetJid, sent.message, textToStore);
+let activeSoftReconnectPromise = null;
+
+async function reconnectSocketPreservingSession(timeoutMs = 15000) {
+  if (activeSoftReconnectPromise) {
+    return await activeSoftReconnectPromise;
   }
-  return sent;
+  activeSoftReconnectPromise = (async () => {
+    console.log('🔄 [SOFT RECONNECT] Refreshing WhatsApp socket while preserving login session...');
+    connected = false;
+    qrData = null;
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+    }
+    if (sock) {
+      try {
+        sock.ev.removeAllListeners();
+        sock.ws?.close();
+        sock.end();
+      } catch (e) {}
+      sock = null;
+    }
+    isStartingBot = false;
+    await startBot(io);
+
+    const startWait = Date.now();
+    while (Date.now() - startWait < timeoutMs) {
+      if (connected && sock) {
+        console.log('✅ [SOFT RECONNECT] Fresh WhatsApp socket connected cleanly.');
+        return true;
+      }
+      await new Promise(r => setTimeout(r, 300));
+    }
+    throw new Error('WhatsApp socket did not reconnect in time. Please check Bot Settings & QR.');
+  })();
+
+  try {
+    return await activeSoftReconnectPromise;
+  } finally {
+    activeSoftReconnectPromise = null;
+  }
+}
+
+async function sendAndStoreMessage(sockInstance, targetJid, content, options = {}, plainTextFallback = null) {
+  let activeSock = sockInstance || sock;
+  if (!activeSock) throw new Error('WhatsApp socket not initialized');
+
+  const storeResult = async (sent) => {
+    if (sent && sent.key && sent.key.id) {
+      const textToStore = plainTextFallback || (typeof content?.text === 'string' ? content.text : (content?.caption || null));
+      await storeBaileysMessage(sent.key.id, targetJid, sent.message, textToStore);
+    }
+    return sent;
+  };
+
+  try {
+    const sent = await activeSock.sendMessage(targetJid, content, options);
+    return await storeResult(sent);
+  } catch (err) {
+    const errMsg = String(err?.message || err || '');
+    const statusCode = err?.output?.statusCode || err?.data || 0;
+    console.warn(`⚠️ [sendAndStoreMessage] First attempt failed for ${targetJid}: ${errMsg} (code=${statusCode})`);
+
+    // 1. Signal session Bad MAC recovery
+    if (errMsg.includes('Bad MAC') || errMsg.includes('Session error')) {
+      repairSignalSession(targetJid);
+      try {
+        const sentRetry = await activeSock.sendMessage(targetJid, content, options);
+        return await storeResult(sentRetry);
+      } catch (retryErr) {
+        console.warn(`⚠️ [sendAndStoreMessage] Signal retry failed: ${retryErr.message}`);
+      }
+    }
+
+    // 2. Media connection refresh for attachments/documents when Baileys mediaConn fails
+    const isMedia = Boolean(content && (content.document || content.image || content.video || content.audio));
+    const isRecoverableTransportError =
+      errMsg.includes('bad-request') ||
+      errMsg.includes('Media upload failed') ||
+      errMsg.includes('Connection Closed') ||
+      errMsg.includes('Precondition Required') ||
+      errMsg.includes('Timed Out') ||
+      statusCode === 400 ||
+      statusCode === 428 ||
+      statusCode === 408;
+
+    if (isMedia && isRecoverableTransportError && typeof activeSock.refreshMediaConn === 'function') {
+      try {
+        console.log('🔄 [MEDIA RECOVERY] Forcing fresh media_conn token...');
+        await activeSock.refreshMediaConn(true);
+        const sentAfterMediaRefresh = await activeSock.sendMessage(targetJid, content, options);
+        return await storeResult(sentAfterMediaRefresh);
+      } catch (mediaErr) {
+        console.warn(`⚠️ [MEDIA RECOVERY] refreshMediaConn failed (${mediaErr.message}), attempting soft socket reconnect...`);
+      }
+    }
+
+    // 3. Non-destructive socket reconnect (clears poisoned mediaConn/device caches without losing login)
+    if (isRecoverableTransportError) {
+      try {
+        await reconnectSocketPreservingSession();
+        if (sock) {
+          const sentAfterReconnect = await sock.sendMessage(targetJid, content, options);
+          return await storeResult(sentAfterReconnect);
+        }
+      } catch (reconnectErr) {
+        console.error(`❌ [sendAndStoreMessage] Retry after soft reconnect failed for ${targetJid}:`, reconnectErr.message);
+        throw reconnectErr;
+      }
+    }
+
+    throw err;
+  }
 }
 
 // Notify staff of new lead via WhatsApp
@@ -1317,15 +1422,30 @@ async function handleDirectIntent(sock, io, chatId, name, phone, text, directInt
       }
 
       if (fs.existsSync(localBrochurePath)) {
+        const brochureCaption = 'Biofast Laboratories (formerly Helix BioGenesis) — Official Information Brochure\n\nFor technical training, skill up-gradation, building of new skills and innovative thinking in Biotechnology.\n\n📍 Lab Location: https://maps.app.goo.gl/M9BGxKCjPn4PDVrU8\n🌐 Website: https://www.helixbiofastlabs.com\n📞 Contact: +91-8383897225';
+        const sendBrochureDocTo = async (destJid) => {
+          const buf = fs.readFileSync(localBrochurePath);
+          try {
+            await sendAndStoreMessage(sock, destJid, {
+              document: buf,
+              fileName: 'Helix_BioFast_Information_Brochure.pdf',
+              mimetype: 'application/pdf',
+              caption: brochureCaption
+            });
+          } catch (capErr) {
+            console.warn(`⚠️ [AUTO BROCHURE] Captioned PDF failed (${capErr.message}), retrying plain PDF + text...`);
+            await sendAndStoreMessage(sock, destJid, {
+              document: buf,
+              fileName: 'Helix_BioFast_Information_Brochure.pdf',
+              mimetype: 'application/pdf'
+            });
+            await sendAndStoreMessage(sock, destJid, { text: brochureCaption });
+          }
+        };
+
         try {
           console.log(`📤 Sending official Information Brochure PDF to ${targetChatId} (source chatId: ${chatId})...`);
-          const buf = fs.readFileSync(localBrochurePath);
-          await sendAndStoreMessage(sock, targetChatId, {
-            document: buf,
-            fileName: 'Helix_BioFast_Information_Brochure.pdf',
-            mimetype: 'application/pdf',
-            caption: 'Biofast Laboratories (formerly Helix BioGenesis) — Official Information Brochure\n\nFor technical training, skill up-gradation, building of new skills and innovative thinking in Biotechnology.\n\n📍 Lab Location: https://maps.app.goo.gl/M9BGxKCjPn4PDVrU8\n🌐 Website: https://www.helixbiofastlabs.com\n📞 Contact: +91-8383897225'
-          });
+          await sendBrochureDocTo(targetChatId);
           await db.logMessage(chatId, 'Biofast Bot', 'bot', '[Sent PDF Document: Helix_BioFast_Information_Brochure.pdf]');
           if (targetChatId !== chatId) {
             await db.logMessage(targetChatId, 'Biofast Bot', 'bot', '[Sent PDF Document: Helix_BioFast_Information_Brochure.pdf]');
@@ -1337,13 +1457,7 @@ async function handleDirectIntent(sock, io, chatId, name, phone, text, directInt
           if (targetChatId !== chatId) {
             try {
               console.log(`🔄 Attempting fallback brochure send to original chatId ${chatId}...`);
-              const buf = fs.readFileSync(localBrochurePath);
-              await sendAndStoreMessage(sock, chatId, {
-                document: buf,
-                fileName: 'Helix_BioFast_Information_Brochure.pdf',
-                mimetype: 'application/pdf',
-                caption: 'Biofast Laboratories (formerly Helix BioGenesis) — Official Information Brochure\n\n📍 Lab Location: https://maps.app.goo.gl/M9BGxKCjPn4PDVrU8\n🌐 Website: https://www.helixbiofastlabs.com\n📞 Contact: +91-8383897225'
-              });
+              await sendBrochureDocTo(chatId);
               sent = true;
             } catch (fallbackErr) {
               console.error('Fallback brochure send failed:', fallbackErr.message);
@@ -3478,6 +3592,15 @@ app.get('/api/bot/status', (req, res) => {
   res.json({ connected, qrData, lastError: lastConnectionError });
 });
 
+app.post('/api/bot/reconnect', async (req, res) => {
+  try {
+    await reconnectSocketPreservingSession();
+    res.json({ success: true, connected, message: 'WhatsApp connection refreshed without losing login.' });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.post('/api/bot/disconnect', async (req, res) => {
   try {
     console.log('\n🔄 [BOT] Disconnecting WhatsApp session upon user request...');
@@ -3630,13 +3753,29 @@ app.post('/api/bot/brochure/send', async (req, res) => {
 
     console.log(`📤 Sending brochure on-demand to ${targetChatId}...`);
     const buf = fs.readFileSync(brochurePath);
+    const brochureCaption =
+      'Biofast Laboratories (formerly Helix BioGenesis) — Official Information Brochure\n\n' +
+      'For technical training, skill up-gradation, building of new skills and innovative thinking in Biotechnology.\n\n' +
+      '📍 Lab Location: https://maps.app.goo.gl/M9BGxKCjPn4PDVrU8\n' +
+      '🌐 Website: https://www.helixbiofastlabs.com\n' +
+      '📞 Contact: +91-8383897225';
 
-    await sendAndStoreMessage(sock, targetChatId, {
-      document: buf,
-      fileName: 'Helix_BioFast_Information_Brochure.pdf',
-      mimetype: 'application/pdf',
-      caption: 'Biofast Laboratories (formerly Helix BioGenesis) — Official Information Brochure\n\nFor technical training, skill up-gradation, building of new skills and innovative thinking in Biotechnology.\n\n📍 Lab Location: https://maps.app.goo.gl/M9BGxKCjPn4PDVrU8\n🌐 Website: https://www.helixbiofastlabs.com\n📞 Contact: +91-8383897225'
-    });
+    try {
+      await sendAndStoreMessage(sock, targetChatId, {
+        document: buf,
+        fileName: 'Helix_BioFast_Information_Brochure.pdf',
+        mimetype: 'application/pdf',
+        caption: brochureCaption
+      });
+    } catch (docErr) {
+      console.warn(`⚠️ [BROCHURE] Captioned PDF failed (${docErr.message}), retrying plain PDF + text fallback...`);
+      await sendAndStoreMessage(sock, targetChatId, {
+        document: buf,
+        fileName: 'Helix_BioFast_Information_Brochure.pdf',
+        mimetype: 'application/pdf'
+      });
+      await sendAndStoreMessage(sock, targetChatId, { text: brochureCaption });
+    }
 
     const logText = '[Sent PDF Document: Helix_BioFast_Information_Brochure.pdf]';
     await db.logMessage(targetChatId, 'Biofast Bot', 'bot', logText);

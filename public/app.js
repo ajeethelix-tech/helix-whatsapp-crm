@@ -1841,9 +1841,14 @@ function updateBotStatusUI({ connected, qrData, lastError }) {
         <i class="fa-solid fa-circle-check" style="font-size: 48px; color: #10B981; margin-bottom: 12px; display: inline-block;"></i>
         <h3 style="margin-bottom: 8px; font-size: 18px; color: #064E3B;">WhatsApp Linked & Connected!</h3>
         <p style="color: var(--text-secondary); margin-bottom: 20px; font-size: 14px;">Your WhatsApp CRM is active and processing enquiries 24/7.</p>
-        <button type="button" class="btn btn-outline" id="btnDisconnectWhatsApp" onclick="disconnectWhatsApp()" style="color: #DC2626; border-color: #DC2626; padding: 10px 20px; font-weight: 600; cursor: pointer; border-radius: 8px;">
-          <i class="fa-solid fa-link-slash"></i> Disconnect & Generate New Barcode
-        </button>
+        <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;">
+          <button type="button" class="btn btn-secondary" id="btnReconnectWhatsApp" onclick="reconnectWhatsAppEngine()" style="padding: 10px 18px; font-weight: 600; cursor: pointer; border-radius: 8px;">
+            <i class="fa-solid fa-arrows-rotate"></i> Refresh Engine (Keep Login)
+          </button>
+          <button type="button" class="btn btn-outline" id="btnDisconnectWhatsApp" onclick="disconnectWhatsApp()" style="color: #DC2626; border-color: #DC2626; padding: 10px 20px; font-weight: 600; cursor: pointer; border-radius: 8px;">
+            <i class="fa-solid fa-link-slash"></i> Disconnect & Generate New Barcode
+          </button>
+        </div>
       </div>
     `;
     if (elements.qrWidgetContainer) elements.qrWidgetContainer.innerHTML = connectedHTML;
@@ -1935,6 +1940,33 @@ async function disconnectWhatsApp() {
   }
 }
 window.disconnectWhatsApp = disconnectWhatsApp;
+
+async function reconnectWhatsAppEngine() {
+  const btn = document.getElementById('btnReconnectWhatsApp');
+  const origHtml = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i> Refreshing...';
+  }
+  try {
+    const res = await fetch('/api/bot/reconnect', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      alert('WhatsApp connection engine refreshed! Your login is preserved.');
+      fetchBotStatus();
+    } else {
+      alert('Refresh failed: ' + (data.error || 'Please check Bot Settings & QR'));
+    }
+  } catch (err) {
+    alert('Error refreshing engine: ' + err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+    }
+  }
+}
+window.reconnectWhatsAppEngine = reconnectWhatsAppEngine;
 
 socket.on('new-message', (data) => {
   if (state.selectedChatId === data.chat_id) {
